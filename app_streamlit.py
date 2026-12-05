@@ -686,6 +686,269 @@ def envoyer_entrainement_intervals(athlete_id, api_key, date_iso, sport_type, no
         raise RuntimeError(f"Erreur API Intervals.icu (HTTP {e.code}) : {detail or e.reason}")
 
 
+
+# =========================================================
+# PROFIL ATHLÈTE INITIAL POUR NOTEBOOKLM
+# =========================================================
+JOURS_SEMAINE = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
+STATUTS_JOUR = [
+    "Repos",
+    "Séance [FIXE]",
+    "Créneau [MODULABLE]",
+    "Travail / Contrainte forte",
+]
+DISCIPLINES_LISTE = [
+    "Trail",
+    "Course à pied (route)",
+    "Vélo de route",
+    "VTT",
+    "Gravel",
+    "Home Trainer",
+    "Renforcement musculaire / PPG",
+    "Natation",
+    "Randonnée / Marche",
+]
+PRIORITES_LISTE = [
+    "Endurance fondamentale (Z2)",
+    "Vitesse / VMA",
+    "Seuil / Tempo",
+    "Dénivelé positif (montée)",
+    "Technique de descente",
+    "Prévention des blessures / Renforcement",
+    "Gestion du poids & nutrition",
+    "Plaisir & régularité",
+]
+
+
+def recuperer_metriques_athlete_intervals(athlete_id, api_key):
+    """Récupère les métriques de base (poids, FC repos/max, LTHR, FTP) depuis le profil Intervals.icu."""
+    athlete_id = (athlete_id or "0").strip() or "0"
+    api_key = (api_key or "").strip()
+    if not api_key:
+        raise ValueError("Renseignez d'abord votre clé API Intervals.icu dans le bandeau supérieur.")
+
+    data = requete_api(f"{BASE_URL_API}/athlete/{athlete_id}", api_key)
+    if not isinstance(data, dict):
+        return {}
+
+    infos = {}
+    if data.get("name"):
+        infos["nom"] = str(data["name"]).strip()
+    sex = (data.get("sex") or "").upper()
+    if sex == "M":
+        infos["sexe"] = "Homme"
+    elif sex == "F":
+        infos["sexe"] = "Femme"
+
+    if data.get("icu_weight"):
+        infos["poids"] = round(float(data["icu_weight"]), 1)
+    if data.get("icu_resting_hr"):
+        infos["fc_repos"] = int(round(float(data["icu_resting_hr"])))
+
+    sport_settings = data.get("sportSettings") or []
+    fc_max_trouve = None
+    lthr_trouve = None
+    ftp_trouve = None
+    zones_fc_txt = ""
+
+    for s in sport_settings:
+        if not isinstance(s, dict):
+            continue
+        types_s = s.get("types") or []
+        if s.get("max_hr") and (fc_max_trouve is None or "Run" in types_s):
+            fc_max_trouve = int(round(float(s["max_hr"])))
+        if s.get("lthr") and (lthr_trouve is None or "Run" in types_s):
+            lthr_trouve = int(round(float(s["lthr"])))
+        if s.get("ftp") and ("Ride" in types_s or "VirtualRide" in types_s or ftp_trouve is None):
+            ftp_trouve = int(round(float(s["ftp"])))
+        if s.get("hr_zones") and isinstance(s["hr_zones"], list) and ("Run" in types_s or not zones_fc_txt):
+            bornes = [int(round(float(z))) for z in s["hr_zones"] if z]
+            if len(bornes) >= 4:
+                lignes_z = [f"Z1 : < {bornes[0]} bpm"]
+                for i in range(len(bornes) - 1):
+                    lignes_z.append(f"Z{i + 2} : {bornes[i]} - {bornes[i + 1]} bpm")
+                lignes_z.append(f"Z{len(bornes) + 1} : > {bornes[-1]} bpm")
+                zones_fc_txt = "\n".join(lignes_z[:5])
+
+    if fc_max_trouve:
+        infos["fc_max"] = fc_max_trouve
+    if lthr_trouve:
+        infos["lthr"] = lthr_trouve
+    if ftp_trouve:
+        infos["ftp"] = ftp_trouve
+    if zones_fc_txt:
+        infos["zones_fc"] = zones_fc_txt
+    return infos
+
+
+def calculer_zones_fc_auto(fc_max=0, fc_repos=0, lthr=0):
+    """Calcule une estimation des 5 zones cardiaques si l'utilisateur ne les a pas saisies manuellement."""
+    if lthr and lthr >= 100:
+        z1 = int(round(lthr * 0.81))
+        z2 = int(round(lthr * 0.89))
+        z3 = int(round(lthr * 0.93))
+        z4 = int(round(lthr * 0.99))
+        return (
+            f"*(Estimation automatique basée sur LTHR = {lthr} bpm)*\n"
+            f"- **Z1 (Récupération)** : < {z1} bpm\n"
+            f"- **Z2 (Endurance fondamentale)** : {z1} - {z2} bpm\n"
+            f"- **Z3 (Tempo / Aérobie soutenu)** : {z2 + 1} - {z3} bpm\n"
+            f"- **Z4 (Seuil anaérobie)** : {z3 + 1} - {z4} bpm\n"
+            f"- **Z5 (VO2 Max / VMA)** : > {z4} bpm"
+        )
+    if fc_max and fc_max >= 120:
+        if fc_repos and 30 <= fc_repos < fc_max - 40:
+            hrr = fc_max - fc_repos
+            b1 = int(round(fc_repos + hrr * 0.60))
+            b2 = int(round(fc_repos + hrr * 0.70))
+            b3 = int(round(fc_repos + hrr * 0.80))
+            b4 = int(round(fc_repos + hrr * 0.90))
+            methode = f"méthode Karvonen (FC Max {fc_max} / FC Repos {fc_repos})"
+        else:
+            b1 = int(round(fc_max * 0.60))
+            b2 = int(round(fc_max * 0.70))
+            b3 = int(round(fc_max * 0.80))
+            b4 = int(round(fc_max * 0.90))
+            methode = f"% FC Max ({fc_max} bpm)"
+        return (
+            f"*(Estimation automatique — {methode})*\n"
+            f"- **Z1 (Récupération)** : < {b1} bpm\n"
+            f"- **Z2 (Endurance fondamentale)** : {b1} - {b2} bpm\n"
+            f"- **Z3 (Tempo)** : {b2 + 1} - {b3} bpm\n"
+            f"- **Z4 (Seuil)** : {b3 + 1} - {b4} bpm\n"
+            f"- **Z5 (VO2 Max / VMA)** : > {b4} bpm"
+        )
+    return "Non renseignées (à compléter dès que la FC Max ou la LTHR est connue)."
+
+
+def generer_document_profil_notebooklm(data):
+    """Génère le document Markdown de référence à importer une seule fois dans NotebookLM."""
+    nom = (data.get("nom") or "Athlète").strip() or "Athlète"
+    horodatage = datetime.now().strftime("%d/%m/%Y à %H:%M")
+
+    disciplines = data.get("disciplines") or []
+    priorites = data.get("priorites") or []
+    zones_fc_saisies = (data.get("zones_fc") or "").strip()
+    if zones_fc_saisies:
+        bloc_zones_fc = "\n".join(
+            f"- {l.strip()}" if not l.strip().startswith("-") else l.strip()
+            for l in zones_fc_saisies.splitlines()
+            if l.strip()
+        )
+    else:
+        bloc_zones_fc = calculer_zones_fc_auto(
+            fc_max=data.get("fc_max") or 0,
+            fc_repos=data.get("fc_repos") or 0,
+            lthr=data.get("lthr") or 0,
+        )
+
+    lignes = [
+        f"# Profil Athlète, Objectifs & Exigences — {nom}",
+        f"*Document de référence généré le {horodatage} — Source permanente NotebookLM*",
+        "",
+        "## Rôle de ce document (Consigne pour l'IA)",
+        "Ce document regroupe toutes les données structurelles de l'athlète qui n'apparaissent pas dans le bilan quotidien extrait automatiquement d'Intervals.icu (profil, métriques de référence, objectifs de courses, semaine type, contraintes médicales, matériel et exigences de coaching). Croise systématiquement ces informations avec le dernier bilan quotidien avant toute analyse ou proposition de séance.",
+        "",
+        "---",
+        "",
+        "## 1. Identité, Gabarit & Profil Sportif",
+        f"- **Athlète** : {nom}",
+        f"- **Âge / Sexe** : {data.get('age') or 'Non renseigné'} ans | {data.get('sexe') or 'Non renseigné'}",
+        f"- **Taille / Poids de référence** : {data.get('taille') or '--'} cm | {data.get('poids') or '--'} kg"
+        + (f" (poids cible : {data['poids_cible']} kg)" if data.get("poids_cible") else ""),
+        f"- **Niveau & expérience** : {data.get('niveau') or 'Intermédiaire'} ({data.get('experience') or 'non précisé'})",
+        f"- **Disciplines pratiquées** : {', '.join(disciplines) if disciplines else 'Non précisées'}",
+        "",
+        "---",
+        "",
+        "## 2. Métriques Physiologiques & Zones d'Entraînement",
+        f"- **FC Max** : {str(data['fc_max']) + ' bpm' if data.get('fc_max') else 'Non renseignée'}",
+        f"- **FC Repos de référence** : {str(data['fc_repos']) + ' bpm' if data.get('fc_repos') else 'Non renseignée'}",
+        f"- **FC Seuil (LTHR)** : {str(data['lthr']) + ' bpm' if data.get('lthr') else 'Non renseignée'}",
+        f"- **VMA** : {str(data['vma']) + ' km/h' if data.get('vma') else 'Non renseignée'}",
+        f"- **Allure seuil (course à pied)** : {data.get('allure_seuil') or 'Non renseignée'}",
+        f"- **FTP Vélo / Home Trainer** : {str(data['ftp']) + ' W' if data.get('ftp') else 'Non renseignée'}",
+        "",
+        "### Zones de Fréquence Cardiaque",
+        bloc_zones_fc,
+        "",
+        f"### Références & Records récents\n{data.get('records') or 'Aucun record ou chrono de référence renseigné.'}",
+        "",
+        "---",
+        "",
+        "## 3. Objectifs & Calendrier de Courses",
+        "### Objectif Principal (Course A)",
+    ]
+
+    if data.get("obj_nom"):
+        lignes.extend([
+            f"- **Épreuve** : {data['obj_nom']}",
+            f"- **Date** : {data.get('obj_date') or 'Non précisée'}",
+            f"- **Profil** : {data.get('obj_distance') or '--'} km | D+ : {data.get('obj_dplus') or 0} m",
+            f"- **Ambition** : {data.get('obj_ambition') or 'Terminer dans de bonnes conditions'}",
+        ])
+    else:
+        lignes.append("- Aucun objectif principal défini pour le moment (maintien en forme / progression générale).")
+
+    lignes.extend([
+        "",
+        "### Objectifs Secondaires (Courses B/C ou défis)",
+        data.get("obj_secondaires") or "Aucun objectif secondaire renseigné.",
+        "",
+        f"### Priorités de progression\n- {', '.join(priorites) if priorites else 'Équilibre général endurance / santé'}",
+        "",
+        "---",
+        "",
+        "## 4. Organisation Type de la Semaine & Contraintes",
+        f"- **Volume hebdomadaire souhaité** : {data.get('volume_hebdo') or 'Non précisé'}",
+        "",
+        "| Jour | Type de créneau | Détail des activités / contraintes |",
+        "| :--- | :--- | :--- |",
+    ])
+
+    semaine = data.get("semaine") or {}
+    for jour in JOURS_SEMAINE:
+        j_info = semaine.get(jour) or {}
+        statut = j_info.get("statut") or "Repos"
+        detail = (j_info.get("detail") or "—").replace("\n", " ").replace("|", "/")
+        lignes.append(f"| **{jour}** | {statut} | {detail} |")
+
+    lignes.extend([
+        "",
+        "### Règles personnelles d'entraînement",
+        data.get("regles_entrainement") or "Respecter la progressivité, éviter d'enchaîner deux séances très intenses et préserver la basse intensité (Zone 2).",
+        "",
+        "---",
+        "",
+        "## 5. Santé, Blessures & Prévention",
+        f"- **Antécédents / zones fragiles** : {data.get('blessures') or 'Rien à signaler.'}",
+        f"- **Contraintes spécifiques (semelles, sommeil, récupération)** : {data.get('contraintes_sante') or 'Aucune contrainte particulière.'}",
+        "",
+        "---",
+        "",
+        "## 6. Matériel & Nutrition à l'Effort",
+        f"- **Montre GPS, capteurs & Home Trainer** : {data.get('materiel_tech') or 'Non renseigné.'}",
+        f"- **Chaussures & vélos utilisés** : {data.get('materiel_sport') or 'Non renseigné.'}",
+        f"- **Habitudes nutrition / hydratation & tolérances** : {data.get('nutrition_habitudes') or 'Non renseigné.'}",
+        "",
+        "---",
+        "",
+        "## 7. Exigences de Coaching (Consignes pour NotebookLM)",
+        f"- **Style de réponses souhaité** : {data.get('style_coaching') or 'Clair, structuré et concret'}",
+        "- **Format des séances proposées** : toujours 100 % en français, dans un bloc de code brut compatible Intervals.icu / Garmin Connect (1 seule cible par étape, sans citations dans le bloc).",
+        "- **Arbitrage de charge** : toujours vérifier la forme, le sommeil, la VFC, la FC de repos et le RPE du dernier bilan avant de proposer une séance intense.",
+    ])
+
+    if data.get("exigences_libres"):
+        lignes.append(f"- **Exigences complémentaires** : {data['exigences_libres']}")
+
+    lignes.append("")
+    return {
+        "contenu": "\n".join(lignes),
+        "nom_fichier": f"Profil_Athlete_NotebookLM_{slugify(nom)}.txt",
+    }
+
+
 # =========================================================
 # INTERFACE STREAMLIT
 # =========================================================
@@ -724,6 +987,8 @@ st.caption("Version Web Cloud • 100 % Intervals.icu (aucune donnée conservée
 
 if "dernier_bilan" not in st.session_state:
     st.session_state.dernier_bilan = None
+if "dernier_profil_nlm" not in st.session_state:
+    st.session_state.dernier_profil_nlm = None
 if "workout_text" not in st.session_state:
     st.session_state.workout_text = (
         "Échauffement\n- 15m Z2 HR\n\n"
@@ -758,7 +1023,7 @@ with st.expander("🔑 Connexion Intervals.icu", expanded=not bool(st.session_st
         key="web_app_url",
     )
 
-tab_bilan, tab_seance, tab_aide = st.tabs(["📊 Générer mon bilan", "📤 Envoyer une séance", "ℹ️ Aide"])
+tab_bilan, tab_seance, tab_profil_nlm, tab_aide = st.tabs(["📊 Bilan", "📤 Séance", "🧩 Profil NotebookLM", "ℹ️ Aide"])
 
 # ---------------------------------------------------------
 # ONGLET 1 : BILAN
@@ -868,7 +1133,230 @@ with tab_seance:
                     st.error(str(e))
 
 # ---------------------------------------------------------
-# ONGLET 3 : AIDE
+# ONGLET 3 : PROFIL INITIAL NOTEBOOKLM
+# ---------------------------------------------------------
+with tab_profil_nlm:
+    st.caption(
+        "Remplissez ce formulaire une seule fois lors de la création de votre carnet NotebookLM. "
+        "Il génère une fiche complète (objectifs, zones, semaine type, santé, matériel, exigences) "
+        "à importer comme source permanente en complément de votre bilan quotidien."
+    )
+
+    if api_key:
+        if st.button("🔄 Pré-remplir mes métriques depuis Intervals.icu", use_container_width=True):
+            try:
+                with st.spinner("Lecture du profil Intervals.icu..."):
+                    infos_icu = recuperer_metriques_athlete_intervals(athlete_id, api_key)
+                if infos_icu.get("nom"):
+                    st.session_state["nlm_nom"] = infos_icu["nom"]
+                if infos_icu.get("sexe"):
+                    st.session_state["nlm_sexe"] = infos_icu["sexe"]
+                if infos_icu.get("poids"):
+                    st.session_state["nlm_poids"] = float(infos_icu["poids"])
+                if infos_icu.get("fc_repos"):
+                    st.session_state["nlm_fc_repos"] = int(infos_icu["fc_repos"])
+                if infos_icu.get("fc_max"):
+                    st.session_state["nlm_fc_max"] = int(infos_icu["fc_max"])
+                if infos_icu.get("lthr"):
+                    st.session_state["nlm_lthr"] = int(infos_icu["lthr"])
+                if infos_icu.get("ftp"):
+                    st.session_state["nlm_ftp"] = int(infos_icu["ftp"])
+                if infos_icu.get("zones_fc"):
+                    st.session_state["nlm_zones_fc"] = infos_icu["zones_fc"]
+                st.success("✅ Métriques récupérées depuis Intervals.icu ! Complétez les champs restants ci-dessous.")
+            except Exception as e:
+                st.warning(f"Impossible de pré-remplir automatiquement : {e}")
+
+    with st.form("form_profil_notebooklm"):
+        st.subheader("1. Identité & Profil sportif")
+        c1, c2, c3 = st.columns([2, 1, 1])
+        with c1:
+            nlm_nom = st.text_input(
+                "Prénom / Nom *",
+                value=st.session_state.get("nlm_nom") or nom_user or "",
+                placeholder="ex: Sophie, Marc...",
+                key="nlm_nom",
+            )
+        with c2:
+            nlm_age = st.number_input("Âge", min_value=14, max_value=95, value=40, step=1)
+        with c3:
+            sexes_opts = ["Non précisé", "Homme", "Femme"]
+            idx_sex = sexes_opts.index(st.session_state.get("nlm_sexe", "Non précisé")) if st.session_state.get("nlm_sexe") in sexes_opts else 0
+            nlm_sexe = st.selectbox("Sexe", sexes_opts, index=idx_sex)
+
+        c4, c5, c6 = st.columns(3)
+        with c4:
+            nlm_taille = st.number_input("Taille (cm)", min_value=120, max_value=220, value=175, step=1)
+        with c5:
+            nlm_poids = st.number_input("Poids actuel (kg)", min_value=35.0, max_value=160.0, value=float(st.session_state.get("nlm_poids", 70.0)), step=0.5)
+        with c6:
+            nlm_poids_cible = st.text_input("Poids cible (optionnel)", placeholder="ex: 68")
+
+        c7, c8 = st.columns(2)
+        with c7:
+            nlm_niveau = st.selectbox("Niveau général", ["Débutant", "Intermédiaire", "Confirmé", "Expert"], index=1)
+        with c8:
+            nlm_experience = st.text_input("Ancienneté / pratique", placeholder="ex: 5 ans de trail, club 2x/sem")
+
+        nlm_disciplines = st.multiselect(
+            "Disciplines pratiquées",
+            DISCIPLINES_LISTE,
+            default=["Trail", "Course à pied (route)"],
+        )
+
+        st.subheader("2. Métriques physiologiques & Zones")
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            nlm_fc_max = st.number_input("FC Max (bpm, 0 si inconnue)", min_value=0, max_value=230, value=int(st.session_state.get("nlm_fc_max", 0)), step=1)
+        with m2:
+            nlm_fc_repos = st.number_input("FC Repos (bpm, 0 si inconnue)", min_value=0, max_value=110, value=int(st.session_state.get("nlm_fc_repos", 0)), step=1)
+        with m3:
+            nlm_lthr = st.number_input("FC Seuil / LTHR (bpm)", min_value=0, max_value=215, value=int(st.session_state.get("nlm_lthr", 0)), step=1)
+
+        m4, m5, m6 = st.columns(3)
+        with m4:
+            nlm_vma = st.number_input("VMA (km/h, 0 si inconnue)", min_value=0.0, max_value=26.0, value=0.0, step=0.5)
+        with m5:
+            nlm_allure_seuil = st.text_input("Allure seuil CAP", placeholder="ex: 4:45/km")
+        with m6:
+            nlm_ftp = st.number_input("FTP Vélo (Watts, 0 si N/A)", min_value=0, max_value=500, value=int(st.session_state.get("nlm_ftp", 0)), step=5)
+
+        nlm_zones_fc = st.text_area(
+            "Zones FC (laisser vide = calcul automatique depuis LTHR ou FC Max)",
+            value=st.session_state.get("nlm_zones_fc", ""),
+            height=90,
+            placeholder="ex:\nZ1 : < 125 bpm\nZ2 : 125 - 142 bpm\nZ3 : 143 - 155 bpm\nZ4 : 156 - 168 bpm\nZ5 : > 168 bpm",
+        )
+        nlm_records = st.text_input("Chronos / références récentes", placeholder="ex: 10 km en 48 min, Trail 25 km 800 D+ en 2h50")
+
+        st.subheader("3. Objectifs & Calendrier")
+        o1, o2 = st.columns([2, 1])
+        with o1:
+            nlm_obj_nom = st.text_input("Objectif principal (Course A)", placeholder="ex: Trail 30 km, Semi-marathon d'Angers...")
+        with o2:
+            nlm_obj_date = st.date_input("Date de l'objectif", value=date.today() + timedelta(days=90))
+
+        o3, o4, o5 = st.columns([1, 1, 2])
+        with o3:
+            nlm_obj_dist = st.number_input("Distance (km)", min_value=0.0, max_value=300.0, value=0.0, step=1.0)
+        with o4:
+            nlm_obj_dplus = st.number_input("Dénivelé D+ (m)", min_value=0, max_value=15000, value=0, step=50)
+        with o5:
+            nlm_obj_ambition = st.text_input("Objectif chrono / ambition", placeholder="ex: Finisher avec plaisir, viser < 3h30")
+
+        nlm_obj_sec = st.text_area(
+            "Objectifs secondaires (Courses B/C, défis)",
+            height=70,
+            placeholder="ex: 10 km en mai, sortie trail 20 km en juin...",
+        )
+        nlm_priorites = st.multiselect(
+            "Priorités de progression",
+            PRIORITES_LISTE,
+            default=["Endurance fondamentale (Z2)", "Prévention des blessures / Renforcement"],
+        )
+
+        st.subheader("4. Semaine type & Contraintes")
+        nlm_volume = st.text_input("Volume hebdomadaire souhaité", placeholder="ex: 3 à 4 séances / 5 à 7 h par semaine")
+
+        semaine_data = {}
+        for jour in JOURS_SEMAINE:
+            cj1, cj2 = st.columns([1, 2])
+            with cj1:
+                st_j = st.selectbox(jour, STATUTS_JOUR, key=f"nlm_st_{jour}")
+            with cj2:
+                det_j = st.text_input(
+                    f"Détail {jour}",
+                    placeholder="ex: 18h30 CAP club, Vélotaf, Renfo 20 min, Repos...",
+                    key=f"nlm_det_{jour}",
+                    label_visibility="collapsed",
+                )
+            semaine_data[jour] = {"statut": st_j, "detail": det_j}
+
+        nlm_regles = st.text_area(
+            "Règles personnelles d'entraînement",
+            height=75,
+            placeholder="ex: Pas de course à pied 2 jours de suite, entraînement polarisé 80/20, garder 1 jour de repos complet...",
+        )
+
+        st.subheader("5. Santé, Matériel & Nutrition")
+        nlm_blessures = st.text_input("Antécédents de blessures / zones fragiles", placeholder="ex: genou droit sensible, tendinite Achille en 2024, RAS...")
+        nlm_contraintes_sante = st.text_input("Particularités (semelles, sommeil, contraintes pro)", placeholder="ex: semelles orthopédiques, travail posté...")
+        nlm_mat_tech = st.text_input("Montre GPS, capteurs & Home Trainer", placeholder="ex: Garmin Forerunner 265, ceinture cardio, Tacx...")
+        nlm_mat_sport = st.text_input("Chaussures & vélos utilisés", placeholder="ex: Chaussures trail + route, VTT, vélo route...")
+        nlm_nutri = st.text_input("Habitudes nutrition / hydratation à l'effort", placeholder="ex: boisson isotonique, gommes/gels, estomac sensible...")
+
+        st.subheader("6. Exigences de coaching (IA NotebookLM)")
+        nlm_style = st.selectbox(
+            "Ton & niveau de détail souhaité",
+            [
+                "Direct, pragmatique et synthétique",
+                "Pédagogique et détaillé (expliquer le pourquoi)",
+                "Exigeant et orienté performance",
+                "Bienveillant, progressif et axé plaisir / santé",
+            ],
+        )
+        nlm_exigences = st.text_area(
+            "Autres consignes pour votre coach IA",
+            height=70,
+            placeholder="ex: Toujours proposer un plan B plus court si fatigue, rappeler les étirements, adapter en cas de chaleur...",
+        )
+
+        generer_fiche = st.form_submit_button("🧩 Générer ma fiche Profil NotebookLM", type="primary", use_container_width=True)
+
+    if generer_fiche:
+        fiche = generer_document_profil_notebooklm({
+            "nom": nlm_nom,
+            "age": nlm_age,
+            "sexe": nlm_sexe,
+            "taille": nlm_taille,
+            "poids": nlm_poids,
+            "poids_cible": nlm_poids_cible.strip(),
+            "niveau": nlm_niveau,
+            "experience": nlm_experience.strip(),
+            "disciplines": nlm_disciplines,
+            "fc_max": nlm_fc_max or None,
+            "fc_repos": nlm_fc_repos or None,
+            "lthr": nlm_lthr or None,
+            "vma": nlm_vma or None,
+            "allure_seuil": nlm_allure_seuil.strip(),
+            "ftp": nlm_ftp or None,
+            "zones_fc": nlm_zones_fc,
+            "records": nlm_records.strip(),
+            "obj_nom": nlm_obj_nom.strip(),
+            "obj_date": nlm_obj_date.isoformat() if nlm_obj_nom.strip() else "",
+            "obj_distance": nlm_obj_dist or None,
+            "obj_dplus": nlm_obj_dplus or 0,
+            "obj_ambition": nlm_obj_ambition.strip(),
+            "obj_secondaires": nlm_obj_sec.strip(),
+            "priorites": nlm_priorites,
+            "volume_hebdo": nlm_volume.strip(),
+            "semaine": semaine_data,
+            "regles_entrainement": nlm_regles.strip(),
+            "blessures": nlm_blessures.strip(),
+            "contraintes_sante": nlm_contraintes_sante.strip(),
+            "materiel_tech": nlm_mat_tech.strip(),
+            "materiel_sport": nlm_mat_sport.strip(),
+            "nutrition_habitudes": nlm_nutri.strip(),
+            "style_coaching": nlm_style,
+            "exigences_libres": nlm_exigences.strip(),
+        })
+        st.session_state.dernier_profil_nlm = fiche
+        st.success("✅ Votre fiche Profil NotebookLM est prête ! Téléchargez-la ou copiez-la pour l'ajouter comme source dans votre carnet.")
+
+    if st.session_state.dernier_profil_nlm:
+        fiche = st.session_state.dernier_profil_nlm
+        st.download_button(
+            label=f"⬇️ Télécharger {fiche['nom_fichier']}",
+            data=fiche["contenu"].encode("utf-8"),
+            file_name=fiche["nom_fichier"],
+            mime="text/plain",
+            use_container_width=True,
+        )
+        with st.expander("📄 Aperçu / Copier la fiche (icône de copie en haut à droite)"):
+            st.code(fiche["contenu"], language="markdown")
+
+# ---------------------------------------------------------
+# ONGLET 4 : AIDE
 # ---------------------------------------------------------
 with tab_aide:
     st.markdown(
@@ -883,6 +1371,12 @@ with tab_aide:
 Dans **Intervals.icu → Paramètres → Connexions → Garmin Connect**, cochez la case
 **Envoyer les entraînements planifiés depuis Intervals**. Toute séance envoyée ici
 apparaîtra automatiquement sur votre montre (jusqu'à 7 jours à l'avance).
+
+### Créer votre propre coach IA dans NotebookLM (1 seule fois)
+1. Ouvrez la copie du carnet modèle partagé et dupliquez-la (ou créez un nouveau carnet sur **notebooklm.google.com**).
+2. Remplissez l'onglet **🧩 Profil NotebookLM** de cette application, puis téléchargez le fichier `Profil_Athlete_NotebookLM_....txt`.
+3. Dans NotebookLM, cliquez sur **+ Ajouter des sources → Importer un fichier** et ajoutez votre fiche profil (une seule fois, à mettre à jour seulement quand vos objectifs ou vos zones changent).
+4. Chaque semaine, générez votre bilan dans l'onglet **📊 Bilan** et remplacez la source bilan dans NotebookLM pour obtenir des analyses et des séances sur mesure.
 
 ### Confidentialité
 Cette application ne possède aucune base de données : votre clé API et vos données
