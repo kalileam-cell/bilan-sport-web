@@ -721,7 +721,7 @@ PRIORITES_LISTE = [
 
 
 def recuperer_metriques_athlete_intervals(athlete_id, api_key):
-    """Récupère les métriques de base (poids, FC repos/max, LTHR, FTP) depuis le profil Intervals.icu."""
+    """Récupère les métriques de base (nom, sexe, âge, taille, poids, FC repos/max, LTHR, FTP, zones) depuis Intervals.icu."""
     athlete_id = (athlete_id or "0").strip() or "0"
     api_key = (api_key or "").strip()
     if not api_key:
@@ -740,10 +740,45 @@ def recuperer_metriques_athlete_intervals(athlete_id, api_key):
     elif sex == "F":
         infos["sexe"] = "Femme"
 
-    if data.get("icu_weight"):
-        infos["poids"] = round(float(data["icu_weight"]), 1)
-    if data.get("icu_resting_hr"):
-        infos["fc_repos"] = int(round(float(data["icu_resting_hr"])))
+    # Âge calculé depuis la date de naissance Intervals.icu (icu_date_of_birth)
+    dob_raw = data.get("icu_date_of_birth") or data.get("date_of_birth") or data.get("dob")
+    if dob_raw:
+        try:
+            dob_d = datetime.strptime(str(dob_raw)[:10], "%Y-%m-%d").date()
+            auj = date.today()
+            age_calc = auj.year - dob_d.year - ((auj.month, auj.day) < (dob_d.month, dob_d.day))
+            if 10 <= age_calc <= 100:
+                infos["age"] = age_calc
+        except ValueError:
+            pass
+
+    # Taille (Intervals.icu stocke généralement height en mètres, ex: 1.78, ou parfois en cm)
+    h_raw = data.get("height") if data.get("height") is not None else data.get("icu_height")
+    if h_raw:
+        try:
+            h_val = float(h_raw)
+            if 0.8 <= h_val <= 2.5:
+                infos["taille"] = int(round(h_val * 100))
+            elif 80 <= h_val <= 250:
+                infos["taille"] = int(round(h_val))
+        except (ValueError, TypeError):
+            pass
+
+    w_raw = data.get("icu_weight") if data.get("icu_weight") is not None else data.get("weight")
+    if w_raw:
+        try:
+            w_val = float(w_raw)
+            if 25 <= w_val <= 200:
+                infos["poids"] = round(w_val, 1)
+        except (ValueError, TypeError):
+            pass
+
+    rhr_raw = data.get("icu_resting_hr") if data.get("icu_resting_hr") is not None else data.get("resting_hr")
+    if rhr_raw:
+        try:
+            infos["fc_repos"] = int(round(float(rhr_raw)))
+        except (ValueError, TypeError):
+            pass
 
     sport_settings = data.get("sportSettings") or []
     fc_max_trouve = None
@@ -779,7 +814,6 @@ def recuperer_metriques_athlete_intervals(athlete_id, api_key):
     if zones_fc_txt:
         infos["zones_fc"] = zones_fc_txt
     return infos
-
 
 def calculer_zones_fc_auto(fc_max=0, fc_repos=0, lthr=0):
     """Calcule une estimation des 5 zones cardiaques si l'utilisateur ne les a pas saisies manuellement."""
@@ -853,8 +887,8 @@ def generer_document_profil_notebooklm(data):
         "",
         "## 1. Identité, Gabarit & Profil Sportif",
         f"- **Athlète** : {nom}",
-        f"- **Âge / Sexe** : {data.get('age') or 'Non renseigné'} ans | {data.get('sexe') or 'Non renseigné'}",
-        f"- **Taille / Poids de référence** : {data.get('taille') or '--'} cm | {data.get('poids') or '--'} kg"
+        f"- **Âge / Sexe** : {str(data['age']) + ' ans' if data.get('age') else 'Non renseigné'} | {data.get('sexe') or 'Non renseigné'}",
+        f"- **Taille / Poids de référence** : {str(data['taille']) + ' cm' if data.get('taille') else 'Non renseignée'} | {str(data['poids']) + ' kg' if data.get('poids') else 'Non renseigné'}"
         + (f" (poids cible : {data['poids_cible']} kg)" if data.get("poids_cible") else ""),
         f"- **Niveau & expérience** : {data.get('niveau') or 'Intermédiaire'} ({data.get('experience') or 'non précisé'})",
         f"- **Disciplines pratiquées** : {', '.join(disciplines) if disciplines else 'Non précisées'}",
@@ -1142,28 +1176,68 @@ with tab_profil_nlm:
         "à importer comme source permanente en complément de votre bilan quotidien."
     )
 
+    # Initialisation propre des champs pré-remplissables (aucune fausse valeur par défaut)
+    _nlm_defaults = {
+        "nlm_nom": nom_user or "",
+        "nlm_sexe": "Non précisé",
+        "nlm_age": None,
+        "nlm_taille": None,
+        "nlm_poids": None,
+        "nlm_fc_max": None,
+        "nlm_fc_repos": None,
+        "nlm_lthr": None,
+        "nlm_ftp": None,
+        "nlm_zones_fc": "",
+    }
+    for _k, _v in _nlm_defaults.items():
+        if _k not in st.session_state:
+            st.session_state[_k] = _v
+
+    if st.session_state.get("nlm_import_msg"):
+        _msg_type, _msg_txt = st.session_state.pop("nlm_import_msg")
+        if _msg_type == "success":
+            st.success(_msg_txt)
+        else:
+            st.warning(_msg_txt)
+
     if api_key:
         if st.button("🔄 Pré-remplir mes métriques depuis Intervals.icu", use_container_width=True):
             try:
                 with st.spinner("Lecture du profil Intervals.icu..."):
                     infos_icu = recuperer_metriques_athlete_intervals(athlete_id, api_key)
-                if infos_icu.get("nom"):
-                    st.session_state["nlm_nom"] = infos_icu["nom"]
-                if infos_icu.get("sexe"):
-                    st.session_state["nlm_sexe"] = infos_icu["sexe"]
-                if infos_icu.get("poids"):
-                    st.session_state["nlm_poids"] = float(infos_icu["poids"])
-                if infos_icu.get("fc_repos"):
-                    st.session_state["nlm_fc_repos"] = int(infos_icu["fc_repos"])
-                if infos_icu.get("fc_max"):
-                    st.session_state["nlm_fc_max"] = int(infos_icu["fc_max"])
-                if infos_icu.get("lthr"):
-                    st.session_state["nlm_lthr"] = int(infos_icu["lthr"])
-                if infos_icu.get("ftp"):
-                    st.session_state["nlm_ftp"] = int(infos_icu["ftp"])
-                if infos_icu.get("zones_fc"):
-                    st.session_state["nlm_zones_fc"] = infos_icu["zones_fc"]
-                st.success("✅ Métriques récupérées depuis Intervals.icu ! Complétez les champs restants ci-dessous.")
+
+                correspondances = [
+                    ("nom", "nlm_nom", "Nom"),
+                    ("sexe", "nlm_sexe", "Sexe"),
+                    ("age", "nlm_age", "Âge"),
+                    ("taille", "nlm_taille", "Taille"),
+                    ("poids", "nlm_poids", "Poids"),
+                    ("fc_repos", "nlm_fc_repos", "FC Repos"),
+                    ("fc_max", "nlm_fc_max", "FC Max"),
+                    ("lthr", "nlm_lthr", "LTHR"),
+                    ("ftp", "nlm_ftp", "FTP"),
+                    ("zones_fc", "nlm_zones_fc", "Zones FC"),
+                ]
+                importes = []
+                manquants = []
+                for cle_src, cle_ui, libelle in correspondances:
+                    if cle_src in infos_icu and infos_icu[cle_src] not in (None, ""):
+                        st.session_state[cle_ui] = infos_icu[cle_src]
+                        importes.append(libelle)
+                    elif cle_src in ("age", "taille", "poids", "fc_max", "fc_repos"):
+                        manquants.append(libelle)
+
+                if importes:
+                    msg = f"✅ Importés depuis Intervals.icu : {', '.join(importes)}."
+                    if manquants:
+                        msg += f" Non renseignés dans Intervals.icu (à compléter si besoin) : {', '.join(manquants)}."
+                    st.session_state["nlm_import_msg"] = ("success", msg)
+                else:
+                    st.session_state["nlm_import_msg"] = (
+                        "warning",
+                        "Aucune métrique personnelle trouvée sur votre profil Intervals.icu. Complétez les champs manuellement.",
+                    )
+                st.rerun()
             except Exception as e:
                 st.warning(f"Impossible de pré-remplir automatiquement : {e}")
 
@@ -1173,22 +1247,41 @@ with tab_profil_nlm:
         with c1:
             nlm_nom = st.text_input(
                 "Prénom / Nom *",
-                value=st.session_state.get("nlm_nom") or nom_user or "",
                 placeholder="ex: Sophie, Marc...",
                 key="nlm_nom",
             )
         with c2:
-            nlm_age = st.number_input("Âge", min_value=14, max_value=95, value=40, step=1)
+            nlm_age = st.number_input(
+                "Âge (ans)",
+                min_value=14,
+                max_value=95,
+                step=1,
+                placeholder="ex: 45",
+                key="nlm_age",
+            )
         with c3:
             sexes_opts = ["Non précisé", "Homme", "Femme"]
-            idx_sex = sexes_opts.index(st.session_state.get("nlm_sexe", "Non précisé")) if st.session_state.get("nlm_sexe") in sexes_opts else 0
-            nlm_sexe = st.selectbox("Sexe", sexes_opts, index=idx_sex)
+            nlm_sexe = st.selectbox("Sexe", sexes_opts, key="nlm_sexe")
 
         c4, c5, c6 = st.columns(3)
         with c4:
-            nlm_taille = st.number_input("Taille (cm)", min_value=120, max_value=220, value=175, step=1)
+            nlm_taille = st.number_input(
+                "Taille (cm)",
+                min_value=120,
+                max_value=220,
+                step=1,
+                placeholder="ex: 178",
+                key="nlm_taille",
+            )
         with c5:
-            nlm_poids = st.number_input("Poids actuel (kg)", min_value=35.0, max_value=160.0, value=float(st.session_state.get("nlm_poids", 70.0)), step=0.5)
+            nlm_poids = st.number_input(
+                "Poids actuel (kg)",
+                min_value=35.0,
+                max_value=160.0,
+                step=0.5,
+                placeholder="ex: 72.0",
+                key="nlm_poids",
+            )
         with c6:
             nlm_poids_cible = st.text_input("Poids cible (optionnel)", placeholder="ex: 68")
 
@@ -1207,25 +1300,53 @@ with tab_profil_nlm:
         st.subheader("2. Métriques physiologiques & Zones")
         m1, m2, m3 = st.columns(3)
         with m1:
-            nlm_fc_max = st.number_input("FC Max (bpm, 0 si inconnue)", min_value=0, max_value=230, value=int(st.session_state.get("nlm_fc_max", 0)), step=1)
+            nlm_fc_max = st.number_input(
+                "FC Max (bpm)",
+                min_value=100,
+                max_value=230,
+                step=1,
+                placeholder="Inconnue",
+                key="nlm_fc_max",
+            )
         with m2:
-            nlm_fc_repos = st.number_input("FC Repos (bpm, 0 si inconnue)", min_value=0, max_value=110, value=int(st.session_state.get("nlm_fc_repos", 0)), step=1)
+            nlm_fc_repos = st.number_input(
+                "FC Repos (bpm)",
+                min_value=30,
+                max_value=110,
+                step=1,
+                placeholder="Inconnue",
+                key="nlm_fc_repos",
+            )
         with m3:
-            nlm_lthr = st.number_input("FC Seuil / LTHR (bpm)", min_value=0, max_value=215, value=int(st.session_state.get("nlm_lthr", 0)), step=1)
+            nlm_lthr = st.number_input(
+                "FC Seuil / LTHR (bpm)",
+                min_value=100,
+                max_value=215,
+                step=1,
+                placeholder="Inconnue",
+                key="nlm_lthr",
+            )
 
         m4, m5, m6 = st.columns(3)
         with m4:
-            nlm_vma = st.number_input("VMA (km/h, 0 si inconnue)", min_value=0.0, max_value=26.0, value=0.0, step=0.5)
+            nlm_vma = st.number_input("VMA (km/h)", min_value=6.0, max_value=26.0, value=None, step=0.5, placeholder="Inconnue")
         with m5:
             nlm_allure_seuil = st.text_input("Allure seuil CAP", placeholder="ex: 4:45/km")
         with m6:
-            nlm_ftp = st.number_input("FTP Vélo (Watts, 0 si N/A)", min_value=0, max_value=500, value=int(st.session_state.get("nlm_ftp", 0)), step=5)
+            nlm_ftp = st.number_input(
+                "FTP Vélo (Watts)",
+                min_value=50,
+                max_value=500,
+                step=5,
+                placeholder="N/A",
+                key="nlm_ftp",
+            )
 
         nlm_zones_fc = st.text_area(
             "Zones FC (laisser vide = calcul automatique depuis LTHR ou FC Max)",
-            value=st.session_state.get("nlm_zones_fc", ""),
             height=90,
             placeholder="ex:\nZ1 : < 125 bpm\nZ2 : 125 - 142 bpm\nZ3 : 143 - 155 bpm\nZ4 : 156 - 168 bpm\nZ5 : > 168 bpm",
+            key="nlm_zones_fc",
         )
         nlm_records = st.text_input("Chronos / références récentes", placeholder="ex: 10 km en 48 min, Trail 25 km 800 D+ en 2h50")
 
