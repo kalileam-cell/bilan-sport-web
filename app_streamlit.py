@@ -62,6 +62,21 @@ SPORTS_PIED = {"Run", "TrailRun", "Walk", "Hike"}
 SPORTS_INTERVALLES = {"Run", "TrailRun", "MountainBikeRide"}
 MOTS_CLES_VELOTAF = ("trj", "trajet", "vélotaf", "velotaf", "commute")
 
+TRADUCTION_PHASES_CYCLE = {
+    "PERIOD": "Phase menstruelle (règles)",
+    "FOLLICULAR": "Phase folliculaire",
+    "OVULATING": "Ovulation",
+    "LUTEAL": "Phase lutéale",
+}
+
+OPTIONS_SUIVI_CYCLE = [
+    "Ne pas intégrer",
+    "Cycle naturel régulier",
+    "Cycle irrégulier",
+    "Contraception hormonale",
+    "Périménopause / Ménopause",
+]
+
 
 # =========================================================
 # OUTILS DE FORMATAGE & API INTERVALS.ICU
@@ -265,6 +280,7 @@ def generer_bilan_intervals(
     api_key,
     nb_jours=30,
     inclure_intervalles=True,
+    inclure_cycle=False,
     ressenti=None,
     progress_cb=None,
 ):
@@ -354,6 +370,15 @@ def generer_bilan_intervals(
             sante["Nombre de pas"] = int(jour["steps"])
         if jour.get("vo2max") is not None:
             sante["VO2 Max"] = round(jour["vo2max"], 1)
+        if inclure_cycle:
+            phase_conf = jour.get("menstrualPhase")
+            phase_pred = jour.get("menstrualPhasePredicted")
+            if phase_conf:
+                p_fr = TRADUCTION_PHASES_CYCLE.get(str(phase_conf).upper(), str(phase_conf))
+                sante["Cycle menstruel"] = p_fr
+            elif phase_pred:
+                p_fr = TRADUCTION_PHASES_CYCLE.get(str(phase_pred).upper(), str(phase_pred))
+                sante["Cycle menstruel"] = f"{p_fr} (estimée)"
 
         if sante:
             journal.setdefault(date_jour, {"sante": {}, "activites": []})
@@ -957,6 +982,28 @@ def generer_document_profil_notebooklm(data):
         "## 5. Santé, Blessures & Prévention",
         f"- **Antécédents / zones fragiles** : {data.get('blessures') or 'Rien à signaler.'}",
         f"- **Contraintes spécifiques (semelles, sommeil, récupération)** : {data.get('contraintes_sante') or 'Aucune contrainte particulière.'}",
+    ])
+
+    cycle_suivi = (data.get("cycle_suivi") or "Ne pas intégrer").strip()
+    if cycle_suivi and cycle_suivi != "Ne pas intégrer":
+        lignes.extend([
+            "",
+            "### Suivi du cycle menstruel & physiologie féminine",
+            f"- **Statut / type de suivi** : {cycle_suivi}",
+        ])
+        if data.get("cycle_duree"):
+            lignes.append(f"- **Durée moyenne du cycle** : {data['cycle_duree']} jours")
+        if data.get("cycle_symptomes"):
+            lignes.append(f"- **Symptômes & ressenti par phase** : {data['cycle_symptomes']}")
+        if data.get("cycle_adaptation"):
+            lignes.append("- **Adaptation des séances souhaitée** : Oui, ajuster l'intensité ou le volume selon la phase du cycle et le ressenti.")
+        lignes.append(
+            "- **Consigne d'analyse physiologique** : Tenir compte des variations hormonales normales "
+            "(notamment une hausse physiologique de la FC de repos, une légère baisse de la VFC ou un sommeil plus léger "
+            "en phase lutéale) afin de ne pas les confondre avec un début de surentraînement."
+        )
+
+    lignes.extend([
         "",
         "---",
         "",
@@ -1050,6 +1097,11 @@ with st.expander("🔑 Connexion Intervals.icu", expanded=not bool(st.session_st
         nb_jours = st.slider("Période (jours glissants)", min_value=7, max_value=90, value=30)
     with col4:
         inclure_intervalles = st.checkbox("Inclure les blocs de travail / intervalles", value=True)
+        inclure_cycle = st.checkbox(
+            "Inclure le suivi du cycle menstruel (si renseigné)",
+            value=False,
+            help="Ajoute la phase du cycle depuis Intervals.icu (/wellness) lorsqu'elle est activée sur votre compte.",
+        )
 
     web_app_url = st.text_input(
         "URL Google Drive Apps Script (optionnel)",
@@ -1077,6 +1129,7 @@ with tab_bilan:
                 api_key=api_key,
                 nb_jours=nb_jours,
                 inclure_intervalles=inclure_intervalles,
+                inclure_cycle=inclure_cycle,
                 ressenti={"fatigue": fatigue, "nutrition": nutrition, "materiel": materiel},
                 progress_cb=lambda pct, msg: barre.progress(min(max(pct, 0), 100), text=msg),
             )
@@ -1406,6 +1459,19 @@ with tab_profil_nlm:
         nlm_mat_sport = st.text_input("Chaussures & vélos utilisés", placeholder="ex: Chaussures trail + route, VTT, vélo route...")
         nlm_nutri = st.text_input("Habitudes nutrition / hydratation à l'effort", placeholder="ex: boisson isotonique, gommes/gels, estomac sensible...")
 
+        with st.expander("🌸 Suivi du cycle menstruel (optionnel — athlètes féminines)", expanded=(st.session_state.get("nlm_sexe") == "Femme")):
+            cy1, cy2 = st.columns([2, 1])
+            with cy1:
+                nlm_cycle_suivi = st.selectbox("Prise en compte par le coach IA", OPTIONS_SUIVI_CYCLE, index=0)
+            with cy2:
+                nlm_cycle_duree = st.number_input("Durée moy. (jours)", min_value=20, max_value=45, value=None, step=1, placeholder="ex: 28")
+            nlm_cycle_symptomes = st.text_area(
+                "Symptômes & ressenti habituel selon les phases",
+                height=70,
+                placeholder="ex: fatigue / crampes J1-J2, meilleure tolérance à l'intensité en phase folliculaire, sommeil plus léger en fin de phase lutéale...",
+            )
+            nlm_cycle_adaptation = st.checkbox("Adapter l'intensité des séances proposées selon la phase du cycle", value=True)
+
         st.subheader("6. Exigences de coaching (IA NotebookLM)")
         nlm_style = st.selectbox(
             "Ton & niveau de détail souhaité",
@@ -1458,6 +1524,10 @@ with tab_profil_nlm:
             "materiel_tech": nlm_mat_tech.strip(),
             "materiel_sport": nlm_mat_sport.strip(),
             "nutrition_habitudes": nlm_nutri.strip(),
+            "cycle_suivi": nlm_cycle_suivi,
+            "cycle_duree": nlm_cycle_duree,
+            "cycle_symptomes": nlm_cycle_symptomes.strip(),
+            "cycle_adaptation": nlm_cycle_adaptation,
             "style_coaching": nlm_style,
             "exigences_libres": nlm_exigences.strip(),
         })
@@ -1499,6 +1569,30 @@ apparaîtra automatiquement sur votre montre (jusqu'à 7 jours à l'avance).
 3. Dans NotebookLM, cliquez sur **+ Ajouter des sources → Importer un fichier** et ajoutez votre fiche profil (une seule fois, à mettre à jour seulement quand vos objectifs ou vos zones changent).
 4. Chaque semaine, générez votre bilan dans l'onglet **📊 Bilan** et remplacez la source bilan dans NotebookLM pour obtenir des analyses et des séances sur mesure.
 
+### Paramétrage du chat NotebookLM (à copier dans Configurer le chat → Personnalisé)
+"""
+    )
+    st.code(
+        """Tu interviens comme un data analyst sportif et un coach pluridisciplinaire expert (sports d'endurance, natation, musculation, sports collectifs ou toute autre discipline déclarée par l'athlète). Ton objectif est d'analyser les données physiologiques, les ressentis et les charges d'entraînement pour optimiser la progression, adapter les séances aux objectifs et prévenir le surentraînement ou les blessures.
+
+Règle de priorité (Profil Athlète) :
+Appuie-toi systématiquement sur la source « Profil Athlète » (disciplines, niveau, objectifs, zones, semaine type [FIXE] / [MODULABLE], antécédents de blessures, physiologie féminine/cycle menstruel si renseigné, matériel et section « Exigences de Coaching »). En cas de doute sur le ton, la longueur ou la manière de répondre, les préférences indiquées dans le Profil Athlète priment toujours sur les présentes consignes générales. Ne te base jamais sur des moyennes génériques si les valeurs personnelles de l'athlète figurent dans ses sources.
+
+Méthode d'analyse exigée :
+
+1. Analyse multifactorielle : Ne restitue jamais une donnée isolée. Croise systématiquement les métriques de charge et de volume (Fitness/CTL, Fatigue/ATL, Forme/TSB, charge des séances, distance, dénivelé, intensité, blocs de travail) avec les métriques de récupération et de ressenti (VFC, FC au repos, sommeil, Body Battery, RPE, note de forme et phase du cycle menstruel si renseignée).
+
+2. Recherche de corrélations : Identifie les tendances par rapport aux valeurs habituelles de l'athlète. Par exemple, si tu observes une baisse de la VFC combinée à une hausse de la FC au repos, un sommeil dégradé ou des RPE élevés sur des séances faciles, signale un risque de fatigue accumulée ou de surentraînement — tout en distinguant, lorsque le suivi du cycle menstruel est activé, une variation hormonale normale (ex. en phase lutéale) d'une surcharge réelle.
+
+3. Justification physiologique calibrée : Appuie toujours tes conclusions sur un lien cause-effet physiologique rigoureux, tout en adaptant le niveau de détail et le ton au « Style de réponses souhaité » dans le Profil Athlète (synthétique et droit au but si demandé, ou développé et pédagogique s'il souhaite comprendre le détail).
+
+4. Recommandations actionnables : Conclus par des ajustements concrets pour les séances à venir (adapter l'intensité, privilégier la basse intensité, alléger le renforcement/musculation, basculer sur un sport porté ou prescrire du repos) en respectant la semaine type et les règles personnelles de l'athlète.
+
+5. Export des séances : Lorsque l'athlète demande une séance à exporter vers Intervals.icu ou Garmin Connect, applique strictement le guide de syntaxe présent dans les sources (bloc de code brut 100 % en français, 1 seule cible par étape, sans texte parasite ni numéro de citation à l'intérieur).""",
+        language="text",
+    )
+    st.markdown(
+        """
 ### Confidentialité
 Cette application ne possède aucune base de données : votre clé API et vos données
 restent uniquement dans la mémoire temporaire de votre navigateur et sont effacées
